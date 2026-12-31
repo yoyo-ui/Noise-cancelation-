@@ -19,8 +19,6 @@ import sys
 import time
 import warnings
 
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
 
 import numpy as np
@@ -42,8 +40,8 @@ def _wpe_chunk_worker(args):
     x, sr = sf.read(inp_path, start=start, stop=stop, dtype="float32", always_2d=False)
     if x.ndim > 1:
         x = x[:, 0]
-    Y = stft(x[None, :], size=2048, shift=512).transpose(2, 0, 1)
-    Z = wpe(Y, taps=18, delay=3, iterations=3, statistics_mode="full").transpose(1, 2, 0)
+    Y = stft(x[None, :], size=2048, shift=512).astype(np.complex64).transpose(2, 0, 1)
+    Z = wpe(Y, taps=16, delay=3, iterations=3, statistics_mode="full").transpose(1, 2, 0)
     z = istft(Z, size=2048, shift=512)[0][: len(x)].astype(np.float32)
     # Match RMS to input so WPE never clips downstream
     rms_in = float(np.sqrt(np.mean(x**2)) + 1e-8)
@@ -95,8 +93,8 @@ def run_wpe_stage(inp_wav: str, wpe_wav: str, workdir: str, workers: int):
         print(f"[WPE] Reusing completed {wpe_wav}", flush=True)
         return
     n = info.frames
-    step = 120 * SR
-    ov = 2 * SR
+    step = 20 * SR
+    ov = 1 * SR
     ranges = build_ranges(n, step, ov)
     cdir = os.path.join(workdir, "wpe_ckpts")
     os.makedirs(cdir, exist_ok=True)
@@ -228,32 +226,81 @@ def run_vf_stage(wpe_wav: str, vf_wav: str, workdir: str, workers: int):
     onnx_path = os.path.join(workdir, "tfgan_44k.onnx")
     export_tfgan_onnx(onnx_path)
 
+    import gc
+    import onnxruntime as ort
+    import torch
+    from voicefixer import VoiceFixer
+    from voicefixer.tools.pytorch_util import from_log
+    from voicefixer.vocoder.model.util import tr_amp_to_db, tr_normalize, tr_pre
+
+    torch.set_num_threads(workers)
+    vf = VoiceFixer()
+    for m in vf._model.modules():
+        if hasattr(m, "parametrizations") and "weight" in m.parametrizations:
+            torch.nn.utils.parametrize.remove_parametrizations(m, "weight", leave_parametrized=True)
+    vf._model.vocoder.model = None
+    gc.collect()
+
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = workers
+    so.inter_op_num_threads = 1
+    so.enable_cpu_mem_arena = False
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    ort_sess = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
+
     n = info.frames
-    step = 29 * SR  # 29s step + 1s overlap = 30s VoiceFixer native window
+    step = 14 * SR  # 14s step + 1s overlap = 15s window (~1.8 GB total RAM, zero swap!)
     ov = 1 * SR
     ranges = build_ranges(n, step, ov)
     cdir = os.path.join(workdir, "vf_ckpts")
     os.makedirs(cdir, exist_ok=True)
-    tasks = [
-        (idx, wpe_wav, st, sp, os.path.join(cdir, f"vf_{idx:04d}.npy"))
-        for idx, (st, sp) in enumerate(ranges)
-    ]
-    done_already = sum(1 for _, _, _, _, p in tasks if os.path.isfile(p))
+    done_already = sum(
+        1 for idx in range(len(ranges)) if os.path.isfile(os.path.join(cdir, f"vf_{idx:04d}.npy"))
+    )
     print(
-        f"[VoiceFixer+ONNX] Resynthesizing {len(ranges)} windows across {workers} workers ({done_already} cached)...",
+        f"[VoiceFixer+ONNX] Resynthesizing {len(ranges)} windows ({workers} AVX-512 threads, {done_already} cached)...",
         flush=True,
     )
     t0 = time.time()
-    with ProcessPoolExecutor(
-        max_workers=workers, initializer=_init_vf_worker, initargs=(onnx_path,)
-    ) as ex:
-        for idx, stop, cached in ex.map(_vf_chunk_worker, tasks):
-            if (idx + 1) % 4 == 0 or idx + 1 == len(ranges):
-                elapsed = time.time() - t0
-                print(
-                    f"  [VF {idx+1:3d}/{len(ranges)}] {stop/SR/60:5.1f} / {n/SR/60:.1f} min (elapsed {elapsed/60:.1f}m)",
-                    flush=True,
-                )
+    for idx, (start, stop) in enumerate(ranges):
+        n_want = stop - start
+        ckpt_path = os.path.join(cdir, f"vf_{idx:04d}.npy")
+        if os.path.isfile(ckpt_path):
+            y = np.load(ckpt_path)
+            if len(y) == n_want:
+                continue
+        seg, _ = sf.read(wpe_wav, start=start, stop=stop, dtype="float32", always_2d=False)
+        if seg.ndim > 1:
+            seg = seg[:, 0]
+        with torch.inference_mode():
+            sp, mel_noisy = vf._pre(vf._model, seg, False)
+            out_model = vf._model(sp, mel_noisy)
+            dmel = from_log(out_model["mel"])
+            voc = vf._model.vocoder
+            mel_in = dmel / voc.weight_torch.type_as(dmel)
+            mel_in = tr_pre(tr_normalize(tr_amp_to_db(torch.abs(mel_in)) - 20.0)[:, 0, ...])
+            wav_ort = ort_sess.run(None, {"mel": mel_in.numpy()})[0]
+            out = torch.from_numpy(wav_ort)
+            mx = float(torch.max(torch.abs(out)))
+            if mx > 1.0:
+                out = out / mx
+            out_trim, _ = vf._trim_center(out, seg)
+            y = out_trim.squeeze().numpy().astype(np.float32)
+        if len(y) < n_want:
+            y = np.pad(y, (0, n_want - len(y)))
+        y = y[:n_want]
+        tmp_p = ckpt_path + ".tmp.npy"
+        np.save(tmp_p, y)
+        os.replace(tmp_p, ckpt_path)
+        if (idx + 1) % 10 == 0 or idx + 1 == len(ranges):
+            elapsed = time.time() - t0
+            done_sec = stop / SR
+            rtf = elapsed / max(1.0, done_sec)
+            eta_m = max(0.0, (n / SR - done_sec) * rtf / 60.0)
+            print(
+                f"  [VF {idx+1:3d}/{len(ranges)}] {done_sec/60:5.1f} / {n/SR/60:.1f} min (RTF {rtf:.2f}x, ETA {eta_m:.1f}m)",
+                flush=True,
+            )
     stitch_checkpoints(ranges, cdir, "vf", vf_wav + ".tmp.wav", SR, ov)
     os.replace(vf_wav + ".tmp.wav", vf_wav)
 
